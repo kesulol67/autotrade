@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "autotrade",
+  "version": "1.0.0",
+  "name": "Auto Trade",
+  "environment": "client",
+  "entrypoints": { "client": ["autotrade.AutoTrade"] },
+  "mixins": ["autotrade.mixins.json"],
+  "depends": { "fabricloader": "*", "minecraft": "1.21.11", "fabric-api": "*" }
+}

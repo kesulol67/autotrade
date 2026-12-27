@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "autotrade.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["MerchantScreenAccessor"],
+  "injectors": { "defaultRequire": 1 }
+}
