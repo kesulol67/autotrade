@@ -9,6 +9,7 @@ import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenMouseEvents;
 import net.fabricmc.fabric.api.client.screen.v1.Screens;
+import net.fabricmc.fabric.api.event.player.UseEntityCallback;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
@@ -18,6 +19,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.MerchantMenu;
@@ -39,13 +41,13 @@ public class AutoTrade implements ClientModInitializer {
         Speed(int delay) { this.delay = delay; }
     }
 
-    private static final int REVISIT_TICKS = 20 * 60; // retry a villager after 1 minute
+    private static final int REVISIT_TICKS = 20 * 60 * 5; // skip a finished villager for 5 minutes
 
     private KeyMapping toggleKey;
-    private boolean autoTrade = false;
+    private boolean autoTrade = true;
     private boolean autoOpen = false;
     private boolean picking = false;
-    private Speed speed = Speed.MEDIUM;
+    private Speed speed = Speed.INSTANT;
     private String targetKey = null;
     private Component targetName = Component.literal("none");
 
@@ -54,6 +56,8 @@ public class AutoTrade implements ClientModInitializer {
     private int openWait = 0;
     private int screenAge = 0;
     private boolean openedByMod = false;
+    private boolean keepOpen = false; // Shift held while opening
+    private int currentId = -1;       // villager last clicked
     private final Map<Integer, Long> visited = new HashMap<>();
 
     private Button pickButton, tradeButton, openButton;
@@ -61,14 +65,23 @@ public class AutoTrade implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
-                "Toggle auto trade", InputConstants.Type.KEYSYM,
+                "Toggle auto open", InputConstants.Type.KEYSYM,
                 GLFW.GLFW_KEY_RIGHT_BRACKET, KeyMapping.Category.MISC));
+
+        UseEntityCallback.EVENT.register((player, level, hand, entity, hit) -> {
+            if (level.isClientSide() && entity instanceof Merchant) {
+                currentId = entity.getId();
+                visited.put(currentId, tick);
+            }
+            return InteractionResult.PASS;
+        });
 
         ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
             if (!(screen instanceof MerchantScreen merchantScreen)) return;
             screenAge = 0;
-            tradeWait = 5;
+            tradeWait = 0;
             picking = false;
+            keepOpen = client.hasShiftDown();
 
             int left = (width - 276) / 2;
             int top = (height - 166) / 2;
@@ -86,14 +99,13 @@ public class AutoTrade implements ClientModInitializer {
                 b.setMessage(Component.literal("Speed: " + speed));
             }).bounds(left + 139, row1, 137, 20).build();
 
-            tradeButton = Button.builder(Component.empty(), b -> toggle(client))
+            tradeButton = Button.builder(Component.empty(), b -> {
+                autoTrade = !autoTrade;
+                refresh();
+            })
                     .bounds(left, row2, 137, 20).build();
 
-            openButton = Button.builder(Component.empty(), b -> {
-                autoOpen = !autoOpen;
-                visited.clear();
-                refresh();
-            }).bounds(left + 139, row2, 137, 20).build();
+            openButton = Button.builder(Component.empty(), b -> toggle(client)).bounds(left + 139, row2, 137, 20).build();
 
             Screens.getButtons(screen).add(pickButton);
             Screens.getButtons(screen).add(speedButton);
@@ -132,12 +144,15 @@ public class AutoTrade implements ClientModInitializer {
     }
 
     private void toggle(Minecraft client) {
-        autoTrade = !autoTrade;
-        visited.clear();
+        autoOpen = !autoOpen;
+        if (autoOpen) autoTrade = true;
+        openWait = 0;
         refresh();
         if (client.player != null) {
             client.player.displayClientMessage(
-                    Component.literal("Auto trade: " + onOff(autoTrade)), true);
+                    Component.literal(autoOpen && targetKey == null
+                            ? "Auto open: ON - open a villager and pick an item first"
+                            : "Auto open: " + onOff(autoOpen)), true);
         }
     }
 
@@ -181,7 +196,6 @@ public class AutoTrade implements ClientModInitializer {
         while (toggleKey.consumeClick()) toggle(client);
 
         if (client.player == null || client.level == null || client.gameMode == null) {
-            autoTrade = false;
             autoOpen = false;
             openedByMod = false;
             visited.clear();
@@ -201,15 +215,15 @@ public class AutoTrade implements ClientModInitializer {
             openWait--;
             return;
         }
-        if (!autoTrade || !autoOpen || targetKey == null || client.player.isShiftKeyDown()) return;
+        if (!autoOpen || targetKey == null || client.player.isShiftKeyDown()) return;
 
         Entity best = null;
-        double bestDistance = 9.0; // 3 blocks
+        double bestDistance = 9.0; // 3 blocks from your eyes to the villager
         for (Entity entity : client.level.entitiesForRendering()) {
             if (!(entity instanceof Merchant) || !entity.isAlive()) continue;
             Long last = visited.get(entity.getId());
             if (last != null && tick - last < REVISIT_TICKS) continue;
-            double distance = client.player.distanceToSqr(entity);
+            double distance = entity.getBoundingBox().distanceToSqr(client.player.getEyePosition());
             if (distance <= bestDistance) {
                 best = entity;
                 bestDistance = distance;
@@ -217,15 +231,16 @@ public class AutoTrade implements ClientModInitializer {
         }
         if (best == null) return;
 
-        visited.put(best.getId(), tick);
+        currentId = best.getId();
+        visited.put(currentId, tick);
         openedByMod = true;
-        openWait = 20;
+        openWait = 10;
         client.gameMode.interact(client.player, best, InteractionHand.MAIN_HAND);
     }
 
     private void tradeTick(Minecraft client, MerchantMenu menu) {
         screenAge++;
-        if (!autoTrade || picking || targetKey == null) return;
+        if (!autoTrade || keepOpen || picking || targetKey == null) return;
         if (tradeWait > 0) {
             tradeWait--;
             return;
@@ -239,10 +254,31 @@ public class AutoTrade implements ClientModInitializer {
         }
         tradeWait = speed.delay;
 
-        // Close villagers the mod opened once there is nothing left to do
-        if (!traded && openedByMod && screenAge > 30) {
+        boolean loaded = !menu.getOffers().isEmpty();
+        if (traded || screenAge <= (loaded ? 2 : 20)) return;
+
+        boolean sells = false;
+        boolean stocked = false;
+        for (MerchantOffer offer : menu.getOffers()) {
+            if (!key(offer.getResult()).equals(targetKey)) continue;
+            sells = true;
+            if (!offer.isOutOfStock()) stocked = true;
+        }
+
+        if (stocked) {
+            // Still in stock but the trade failed: no emeralds or inventory full
+            client.player.displayClientMessage(
+                    Component.literal("Can't trade: check emeralds and inventory space"), true);
+            visited.remove(currentId);
+            autoOpen = false;
+            refresh();
+            tradeWait = 20;
+        }
+
+        // Close when this villager is finished, or if the mod opened it
+        if (openedByMod || (sells && !stocked)) {
             openedByMod = false;
-            openWait = 10;
+            openWait = 1;
             client.player.closeContainer();
         }
     }
